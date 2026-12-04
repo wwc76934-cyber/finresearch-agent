@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date
+from typing import Callable
 
 from data_platform.catalog import cn_name
 from data_platform.schema import MetricRecord, StatementScope
@@ -63,39 +64,55 @@ def _period(ctx: RunContext, args: dict) -> date:
     return label_to_end(p) if p else tools.latest_period(ctx)
 
 
-def run_tool(ctx: RunContext, name: str, args: dict) -> tuple[str, list]:
-    """Execute one tool. Returns (raw text for the transcript, evidence cards it produced)."""
+def run_tool(ctx: RunContext, name: str, args: dict,
+             capture: Callable[[str, list], None] | None = None) -> tuple[str, list]:
+    """Execute a B2 tool. Native callers can retain source objects before rendering."""
     if name == "get_statements":
         pe = _period(ctx, args)
         recs = tools.get_financial_statements(ctx, pe)
+        if capture is not None:
+            capture("metrics", list(recs.values()))
         return f"{period_label(pe)}报表：" + _render(recs), [ctx.evidence_from_metric(r, "react") for r in recs.values()]
     if name == "get_ratios":
         pe = _period(ctx, args)
         recs = {**tools.calculate_financial_ratios(ctx, pe), **tools.calculate_growth_metrics(ctx, pe)}
+        if capture is not None:
+            capture("metrics", list(recs.values()))
         return f"{period_label(pe)}比率与增速：" + _render(recs), [ctx.evidence_from_metric(r, "react") for r in recs.values()
                                                                     if r.value is not None]
     if name == "get_valuation":
         recs = {**tools.calculate_valuation_metrics(ctx), **tools.calculate_risk_metrics(ctx)}
         peer = tools.get_industry_peers(ctx)
         recs["peer_pe_median"] = peer
+        if capture is not None:
+            capture("metrics", list(recs.values()))
         return "估值与风险：" + _render(recs), [ctx.evidence_from_metric(r, "react") for r in recs.values() if r.value is not None]
     if name == "detect_anomalies":
         pe = _period(ctx, args)
         flags = tools.detect_financial_anomalies(ctx, pe)
+        if capture is not None:
+            capture("flags", flags)
+            capture("metrics", [rec for f in flags for m in f.metric_ids if (rec := ctx.metric(m)) is not None])
         evs = [ctx.evidence_from_metric(ctx.metric(m), "react") for f in flags for m in f.metric_ids if ctx.metric(m)]
         return (f"{period_label(pe)}异常信号：" + ("；".join(f"[{f.code}]{f.message}" for f in flags) or "未发现")), evs
     if name == "search_documents":
         sec = args.get("section")
         hits = tools.retrieve_document_evidence(ctx, str(args.get("query", ""))[:80], [sec] if sec in ("NOTES", "MDA", "ANNOUNCEMENT") else None, top_k=3)
+        if capture is not None:
+            capture("hits", hits)
         evs = [ctx.evidence_from_hit(h, "react") for h in hits]
         return "\n".join(f"[{e.summary}] {e.excerpt[:600]}" for e in evs) or "未检索到相关片段", evs
     if name == "list_announcements":
         # title, date and the opening of the body for the latest few: enough to decide what matters. The multi-agent
         # News subgraph reads the same bodies, so the single agent is not handicapped on information.
         docs = tools.get_company_announcements(ctx)
+        if capture is not None:
+            capture("announcements", docs)
         evs, lines = [], []
         for d in docs[-6:]:
             hits = tools.retrieve_document_evidence(ctx, d.title, doc_ids=[d.document_id], top_k=1)
+            if capture is not None:
+                capture("hits", hits)
             if hits:
                 ev = ctx.evidence_from_hit(hits[0], "react")
                 evs.append(ev)
@@ -140,6 +157,7 @@ def react(ctx: RunContext, asks) -> bool:
         d = call_json(ctx.llm, ctx.tracer, "react", SYSTEM, user, "strong",
                       validate=lambda d: isinstance(d.get("final"), dict) or isinstance(d.get("action"), str))
         if d is None:
+            ctx.tracer.event({"type": "b2_react_outcome", "status": "invalid_or_unavailable", "rounds": n})
             return bool(steps) and False
         if isinstance(d.get("final"), dict):
             final = d["final"]
@@ -148,13 +166,18 @@ def react(ctx: RunContext, asks) -> bool:
             break
         name, args = d["action"], d.get("args") if isinstance(d.get("args"), dict) else {}
         oid = f"O{n}"
+        error = None
         try:
             text, evs = run_tool(ctx, name, args)
         except Exception as exc:  # noqa: BLE001 - a tool failure is an observation the agent can react to
+            error = type(exc).__name__
             text, evs = f"错误：{type(exc).__name__}: {exc}", []
         obs[oid] = Observation(oid, name, text, evs)
+        ctx.tracer.event({"type": "b2_tool_observation", "name": name, "args": d.get("args", {}),
+                          "error": error, "has_evidence": bool(evs)})
         steps.append({"n": n, "oid": oid, "action": name, "args": args, "thought": str(d.get("thought", ""))[:200]})
     if final is None:
+        ctx.tracer.event({"type": "b2_react_outcome", "status": "model_round_limit", "rounds": n})
         return True            # no answer after the step budget: report nothing rather than guess
     if final.get("can_answer") is False:
         ctx.open_questions.append({"topic": ctx.request.question[:60], "reason": str(final.get("reason") or "代理判断无法回答")[:120]})
@@ -187,4 +210,6 @@ def react(ctx: RunContext, asks) -> bool:
         if allev:
             ctx.add_claim("answer", "derived_metric", f"{cn_name(a.metric.split(':')[-1])}为{fmt(rec)}", allev[:1], "react")
     ctx.note(f"[react] steps={[s['action'] for s in steps]} dropped={[o for o, x in obs.items() if x.dropped]}")
+    ctx.tracer.event({"type": "b2_react_outcome", "status": "unanswerable" if final.get("can_answer") is False else "final",
+                      "rounds": n})
     return True

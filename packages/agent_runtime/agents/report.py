@@ -79,7 +79,7 @@ def _close_hypotheses(ctx: RunContext, kept: list) -> None:
                                        "reason": "候选证据未通过核验，或检索未命中，故不作结论"})
 
 
-def build_report(ctx: RunContext, debate: dict, risk: dict, architecture: str) -> dict:
+def build_report(ctx: RunContext, debate: dict, risk: dict, architecture: str, *, summarize: bool = True) -> dict:
     verifier_on = ctx.config.tier1_verifier or ctx.config.tier2_verifier
     keep = ("VERIFIED", "PARTIALLY_SUPPORTED") if verifier_on else ("DRAFT", "VERIFIED", "PARTIALLY_SUPPORTED")
     sec = ctx.svc.resolve_security(ctx.ticker)
@@ -98,7 +98,7 @@ def build_report(ctx: RunContext, debate: dict, risk: dict, architecture: str) -
     used_ev = sorted({e for c in claims for e in c.evidence_ids})
     used_metrics = sorted({m for e in used_ev for m in ctx.evidence[e].metric_ids if e in ctx.evidence})
     sys_p = "你是研报撰写Agent。根据已核验论断写不超过150字的执行摘要，不得出现任何数字，不得引入新事实。输出JSON {\"summary\":\"...\"}"
-    data = None if ctx.route.fast else call_json(ctx.llm, ctx.tracer, "report", sys_p, json.dumps([c.text for c in claims[:30]], ensure_ascii=False),
+    data = None if ctx.route.fast or not summarize else call_json(ctx.llm, ctx.tracer, "report", sys_p, json.dumps([c.text for c in claims[:30]], ensure_ascii=False),
                      "strong", validate=lambda d: isinstance(d.get("summary"), str) and not any(ch.isdigit() for ch in d["summary"]))
     exec_summary = data["summary"] if data else debate.get("manager_summary", "") if debate else ""
     rep = {

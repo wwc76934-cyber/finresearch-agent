@@ -39,11 +39,46 @@ class LLMResult:
     model: str
 
 
+@dataclass(frozen=True)
+class NativeToolCall:
+    id: str
+    name: str
+    arguments: str
+
+    def message_part(self) -> dict:
+        return {"id": self.id, "type": "function",
+                "function": {"name": self.name, "arguments": self.arguments}}
+
+
+@dataclass
+class NativeLLMResult(LLMResult):
+    tool_calls: tuple[NativeToolCall, ...] = ()
+    finish_reason: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    usage_source: str = "estimated"
+    reasoning_content: str | None = None
+
+    def assistant_message(self) -> dict:
+        message: dict[str, Any] = {"role": "assistant", "content": self.text}
+        if self.tool_calls:
+            message["tool_calls"] = [call.message_part() for call in self.tool_calls]
+            if self.reasoning_content is not None:
+                message["reasoning_content"] = self.reasoning_content
+        return message
+
+
 class BaseLLM:
     online = False
 
     def chat(self, system: str, user: str, tier: str = "strong", json_mode: bool = False) -> LLMResult:
         raise NotImplementedError
+
+    def chat_with_tools(self, messages: list[dict], tools: list[dict],
+                        tool_choice: str | dict = "auto", tier: str = "strong") -> NativeLLMResult:
+        return NativeLLMResult(None, 0, 0, 0, type(self).__name__, error_code="NATIVE_TOOLS_UNSUPPORTED",
+                               error_message="This backend has no native Chat Completions tool adapter.",
+                               usage_source="unavailable")
 
 
 class OfflineLLM(BaseLLM):
@@ -94,6 +129,91 @@ class OpenAICompatLLM(BaseLLM):
                     break
                 time.sleep(2 ** attempt)
         return LLMResult(None, estimate_tokens(system + user), 0, (time.perf_counter() - t0) * 1000, self.models[tier])
+
+    def chat_with_tools(self, messages: list[dict], tools: list[dict],
+                        tool_choice: str | dict = "auto", tier: str = "strong") -> NativeLLMResult:
+        model = self.models[tier]
+        body = {"model": model, "temperature": 0.1, "messages": messages,
+                "tools": tools, "tool_choice": tool_choice}
+        started = time.perf_counter()
+        estimated_input = estimate_tokens(json.dumps(body, ensure_ascii=False))
+        usage: Any = None
+
+        def failure(code: str, message: str) -> NativeLLMResult:
+            inp, out, source = _native_usage(usage, estimated_input, 0)
+            return NativeLLMResult(None, inp, out, (time.perf_counter() - started) * 1000, model,
+                                   error_code=code, error_message=message, usage_source=source)
+
+        # One request per native round. Legacy chat retains its own retry and fallback behavior.
+        try:
+            response = self.client.post(f"{self.base_url}/chat/completions", json=body)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if _rejects_native_tools(exc.response):
+                return failure("NATIVE_TOOLS_UNSUPPORTED", f"Provider rejected native tools (HTTP {status}).")
+            return failure("MODEL_HTTP_ERROR", f"Chat Completions returned HTTP {status}.")
+        except httpx.HTTPError as exc:
+            return failure("MODEL_TRANSPORT_ERROR", f"Chat Completions transport error ({type(exc).__name__}).")
+
+        try:
+            payload = response.json()
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            choice = payload["choices"][0]
+            message = choice["message"]
+            if message.get("function_call") or choice.get("finish_reason") == "function_call":
+                return failure("NATIVE_TOOLS_UNSUPPORTED", "Provider returned the legacy function_call protocol.")
+            calls = _native_calls(message.get("tool_calls"))
+            content = message.get("content")
+            if (content is not None and not isinstance(content, str)) or (
+                choice.get("finish_reason") == "tool_calls" and not calls
+            ):
+                raise ValueError("invalid assistant content or missing tool calls")
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            return failure("MODEL_PROTOCOL_ERROR", "Invalid Chat Completions assistant message or tool call envelope.")
+
+        reasoning = message.get("reasoning_content")
+        estimated_output = estimate_tokens(json.dumps(message, ensure_ascii=False))
+        inp, out, source = _native_usage(usage, estimated_input, estimated_output)
+        return NativeLLMResult(content, inp, out, (time.perf_counter() - started) * 1000, model, calls,
+                               choice.get("finish_reason"), usage_source=source,
+                               reasoning_content=reasoning if isinstance(reasoning, str) else None)
+
+
+def _native_usage(usage: Any, estimated_input: int, estimated_output: int) -> tuple[int, int, str]:
+    if isinstance(usage, dict):
+        inp, out = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if type(inp) is int and inp >= 0 and type(out) is int and out >= 0:
+            return inp, out, "provider"
+    return estimated_input, estimated_output, "estimated"
+
+
+def _native_calls(raw: Any) -> tuple[NativeToolCall, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("tool_calls must be an array")
+    calls = []
+    for item in raw:
+        ident, fn = item["id"], item["function"]
+        name, arguments = fn["name"], fn["arguments"]
+        if (item.get("type") != "function" or not isinstance(ident, str) or not ident.strip()
+                or not isinstance(name, str) or not name.strip() or not isinstance(arguments, str)):
+            raise ValueError("invalid native tool call")
+        calls.append(NativeToolCall(ident, name, arguments))
+    if len({call.id for call in calls}) != len(calls):
+        raise ValueError("duplicate tool call IDs in the same assistant message")
+    return tuple(calls)
+
+
+def _rejects_native_tools(response: httpx.Response) -> bool:
+    if response.status_code not in (400, 404, 422, 501):
+        return False
+    detail = response.text[:4000].lower()
+    identifies_tools = any(word in detail for word in ("tools", "tool_choice", "tool calling", "function calling"))
+    unsupported = any(word in detail for word in ("not support", "unsupported", "not available", "unknown parameter",
+                                                  "unrecognized", "not enabled", "not implemented", "not permit"))
+    return identifies_tools and unsupported
 
 
 def parse_json(text: Optional[str]) -> Optional[dict]:

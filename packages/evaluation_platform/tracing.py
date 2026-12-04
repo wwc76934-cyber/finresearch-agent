@@ -192,31 +192,37 @@ class Tracer:
                 self._root.set_attribute(k, _attr(v))
 
     def tool(self, name: str, args: dict, result: Any = None, error: Optional[str] = None,
-             latency_ms: float = 0.0) -> None:
+             latency_ms: float = 0.0, *, details: Optional[dict] = None) -> None:
         span = self._cur()
         self._instant_span(f"tool.call.{name}", {"tool": name, "args": args, "result": result if result is not None else ""},
                            latency_ms, error)
         rec = {"tool": name, "args": json.loads(json.dumps(args, default=str)), "error": error,
                "result": result if isinstance(result, (str, int, float)) or result is None else str(result)[:300]}
+        if details is not None:
+            rec["details"] = details
         if span is not None:
             span["tool_calls"].append(rec)
         self._emit({"type": "tool", "node": span["node"] if span else None, **rec})
 
-    def llm(self, node: str, res, tier: str) -> None:
+    def llm(self, node: str, res, tier: str, *, success: Optional[bool] = None,
+            details: Optional[dict] = None) -> None:
+        success = res.text is not None if success is None else success
         span = self._cur()
         if span is not None:
             with self._lock:  # LLM calls may run in parallel threads
                 span["input_tokens"] += res.input_tokens
                 span["output_tokens"] += res.output_tokens
-                span["llm_calls"].append({"model": res.model, "tier": tier, "in": res.input_tokens,
-                                          "out": res.output_tokens, "latency_ms": res.latency_ms,
-                                          "online": res.text is not None})
+                call = {"model": res.model, "tier": tier, "in": res.input_tokens,
+                        "out": res.output_tokens, "latency_ms": res.latency_ms, "online": success}
+                if details is not None:
+                    call["details"] = details
+                span["llm_calls"].append(call)
         if res.model != "context":
             self._instant_span(f"llm.completion.{res.model}",
                                {"gen_ai.request.model": res.model, "tier": tier, "node": node,
                                 "gen_ai.usage.prompt_tokens": res.input_tokens,
-                                "gen_ai.usage.completion_tokens": res.output_tokens, "online": res.text is not None},
-                               res.latency_ms, None if res.text is not None else "llm call failed or offline")
+                                "gen_ai.usage.completion_tokens": res.output_tokens, "online": success},
+                               res.latency_ms, None if success else "llm call failed or offline")
 
     def totals(self) -> dict:
         tin = sum(s["input_tokens"] for s in self.spans)

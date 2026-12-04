@@ -52,8 +52,9 @@ def run_task(task: dict, arch: str, persist: bool) -> dict:
 
         ThesisMemoryStore().purge(scope)
     scores = evaluate(task, rep)
+    finished = rep.get("run_outcome", {}).get("has_final_output", True)
     return {"task_id": task["task_id"], "architecture": arch, "run_id": rep["run_id"], "category": task["category"],
-            "dataset": task["dataset"], "passed": task_passed(scores, task), "error_category": classify(task, rep, scores),
+            "dataset": task["dataset"], "passed": finished and task_passed(scores, task), "error_category": classify(task, rep, scores),
             "scores": scores, "latency_ms": rep["totals"]["latency_ms"],
             "llm_calls_failed": rep["totals"].get("llm_calls_failed", 0)}
 

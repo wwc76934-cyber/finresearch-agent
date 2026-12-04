@@ -392,7 +392,8 @@ def finalize(ctx: RunContext, rep: dict, started: datetime, latency_ms: float, p
         with get_session_factory(ctx.db_url)() as s:
             s.add(ResearchRunRow(run_id=ctx.run_id, snapshot_id=ctx.snapshot_id, ticker=ctx.ticker, as_of=ctx.as_of,
                                  request=json.loads(ctx.request.model_dump_json()), architecture=ctx.config.name,
-                                 status="done", started_at=started, finished_at=datetime.now(), latency_ms=latency_ms,
+                                 status="done" if rep.get("run_outcome", {}).get("has_final_output", True) else "failed",
+                                 started_at=started, finished_at=datetime.now(), latency_ms=latency_ms,
                                  total_tokens=totals["input_tokens"] + totals["output_tokens"], cost_cny=cost,
                                  report=json.loads(json.dumps(rep, default=str))))
             for c in ctx.claims.values():
@@ -418,6 +419,8 @@ def run_research(request: ResearchRequest, architecture: str | ArchConfig = "B4"
     from .baselines import BASELINES
 
     name = architecture if isinstance(architecture, str) else architecture.name
+    if architecture == "B2-Native":
+        return BASELINES[architecture](request, db_url=db_url, llm=llm, listener=listener, persist=persist, run_id=run_id)
     if isinstance(architecture, str) and architecture in BASELINES:
         return BASELINES[architecture](request, db_url=db_url, llm=llm, listener=listener, persist=persist)
     config = architecture if isinstance(architecture, ArchConfig) else ARCHITECTURES[architecture]

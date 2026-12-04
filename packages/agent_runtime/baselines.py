@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import asdict
 from datetime import datetime
 from typing import Optional
 
@@ -183,4 +184,28 @@ def b2_react(ctx: RunContext) -> dict:
     return {}
 
 
-BASELINES = {"B0": b0_vanilla, "B1": b1_naive, "B2": b2_react}
+def b2_native(request: ResearchRequest, db_url=None, llm=None, listener=None, persist=True, run_id=None) -> dict:
+    from .native_runtime import run_native
+
+    name = "B2-Native"
+    started, t0 = datetime.now(), time.perf_counter()
+    ctx = prepare(request, ArchConfig(name=name, **OFF), db_url, llm, listener, run_id)
+    try:
+        with ctx.tracer.node("react_native") as span:
+            outcome, results = run_native(ctx)
+            summary = {**asdict(outcome), "has_final_output": outcome.has_final_output}
+            span["summary"] = f"{outcome.status}: {outcome.model_rounds} model rounds, {outcome.tool_calls} admitted calls"
+            if not outcome.has_final_output:
+                span["status"] = "error"
+        if outcome.has_final_output:
+            faults.inject(ctx)  # preserve the existing evaluator's explicit post-runtime fault injection
+        with ctx.tracer.node("report"):
+            rep = report_mod.build_report(ctx, {}, {}, name, summarize=False)
+        rep["run_outcome"] = summary
+        rep["tool_artifacts"] = {r.tool_call_id: r.artifact for r in results if r.artifact}
+        return finalize(ctx, rep, started, (time.perf_counter() - t0) * 1000, persist)
+    finally:
+        drop_context(ctx.run_id)
+
+
+BASELINES = {"B0": b0_vanilla, "B1": b1_naive, "B2": b2_react, "B2-Native": b2_native}
