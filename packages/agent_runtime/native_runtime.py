@@ -6,7 +6,7 @@ import math
 import time
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
@@ -156,12 +156,12 @@ def _apply_final(ctx: RunContext, final: FinalOutput, asks: list[Ask],
 
 
 def _record_result(ctx: RunContext, call: NativeToolCall, result: ToolResult, round_no: int,
-                   results: list[ToolResult], signatures: dict[str, set[str]]) -> dict:
+                   results: list[ToolResult], signatures: dict[str, set[str]], trace_args: str) -> dict:
     response = result.message()
     signature = result.arguments_fingerprint
     digest = result.fingerprint()
     seen = signatures.setdefault(signature, set()) if signature else set()
-    ctx.tracer.tool("native_dispatch", {"name": call.name, "arguments": call.arguments},
+    ctx.tracer.tool("native_dispatch", {"name": call.name, "arguments": trace_args},
                     result=response["content"], error=result.error_message, latency_ms=result.latency_ms,
                     details={"round": round_no, "tool_call_id": call.id, "status": result.status,
                              "error_code": result.error_code, "retryable": result.retryable,
@@ -175,7 +175,8 @@ def _record_result(ctx: RunContext, call: NativeToolCall, result: ToolResult, ro
 
 
 def run_native(ctx: RunContext, registry: ToolRegistry | None = None,
-               limits: RunLimits = RunLimits()) -> tuple[RunOutcome, list[ToolResult]]:
+               limits: RunLimits = RunLimits(), *,
+               render_system: Callable[[str, list[dict]], str] | None = None) -> tuple[RunOutcome, list[ToolResult]]:
     registry = registry or financial_registry()
     tool_specs = registry.specifications()
     results: list[ToolResult] = []
@@ -206,6 +207,8 @@ def run_native(ctx: RunContext, registry: ToolRegistry | None = None,
                 {"role": "user", "content": json.dumps(question, ensure_ascii=False)}]
     last_batch: list[ToolResult] = []
     for round_no in range(1, limits.model_rounds + 1):
+        if render_system is not None:
+            messages[0] = {"role": "system", "content": render_system(SYSTEM, tool_specs)}
         choice = "auto" if used < limits.tool_calls else "none"
         started = time.perf_counter()
         try:
@@ -251,7 +254,8 @@ def run_native(ctx: RunContext, registry: ToolRegistry | None = None,
                 used += 1
                 result = registry.execute(ctx, call)
             last_batch.append(result)
-            messages.append(_record_result(ctx, call, result, round_no, results, signatures))
+            messages.append(_record_result(ctx, call, result, round_no, results, signatures,
+                                           registry.trace_arguments(call)))
         if rejected:
             return outcome(RunStatus.TOOL_BUDGET, "TOOL_BUDGET", "The requested batch exceeds the remaining budget.")
         if any(r.error_code == "PIT_EVIDENCE_BLOCKED" for r in last_batch):

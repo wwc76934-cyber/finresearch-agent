@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from functools import partial
-from typing import Callable, Literal
+from typing import Callable, Iterable, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -67,6 +67,7 @@ class ToolDefinition:
     parameters: type[ToolArgs]
     handler: Callable[[RunContext, ToolArgs], ToolOutput]
     retryable_exceptions: tuple[type[Exception], ...] = ()
+    public_arguments: frozenset[str] | None = None
 
     def specification(self) -> dict:
         return {"type": "function", "function": {"name": self.name, "description": self.description,
@@ -135,6 +136,10 @@ class ToolRegistry:
     def specifications(self) -> list[dict]:
         return [definition.specification() for definition in self._definitions.values()]
 
+    def trace_arguments(self, call: NativeToolCall) -> str:
+        definition = self._definitions.get(call.name)
+        return "[redacted]" if definition and definition.public_arguments is not None else call.arguments
+
     def validate(self, call: NativeToolCall) -> tuple[ToolDefinition, ToolArgs]:
         definition = self._definitions.get(call.name)
         if definition is None:
@@ -148,6 +153,8 @@ class ToolRegistry:
         try:
             validated = definition.parameters.model_validate(payload)
         except ValidationError as exc:
+            if definition.public_arguments is not None:
+                raise InvalidToolCall("INVALID_ARGUMENTS", "Check the tool argument schema.") from None
             fields = [f"{'.'.join(map(str, error['loc']))[:60]} ({error['type']})"
                       for error in exc.errors(include_input=False, include_context=False, include_url=False)[:8]]
             raise InvalidToolCall("INVALID_ARGUMENTS", "Check the tool schema: " + ", ".join(fields)) from None
@@ -155,7 +162,7 @@ class ToolRegistry:
 
     def execute(self, ctx: RunContext, call: NativeToolCall) -> ToolResult:
         started = time.perf_counter()
-        signature = fingerprint([call.name, call.arguments])
+        signature = fingerprint([call.name, self.trace_arguments(call)])
         invoked = False
 
         def result(status: ToolStatus, **fields) -> ToolResult:
@@ -166,7 +173,10 @@ class ToolRegistry:
             definition, args = self.validate(call)
         except InvalidToolCall as exc:
             return result(ToolStatus.INVALID, error_code=exc.code, error_message=str(exc))
-        signature = fingerprint([call.name, args.model_dump()])
+        if definition.public_arguments is None:
+            signature = fingerprint([call.name, args.model_dump()])
+        else:
+            signature = fingerprint([call.name, args.model_dump(include=set(definition.public_arguments))])
         try:
             if isinstance(args, PeriodArgs) and args.period and label_to_end(args.period) > ctx.as_of.date():
                 return result(ToolStatus.INVALID, error_code="PIT_PERIOD_AFTER_AS_OF",
@@ -188,6 +198,8 @@ class ToolRegistry:
             return result(ToolStatus.NO_DATA if output.no_data_code else ToolStatus.SUCCESS,
                           model_visible_content=text, evidence_ids=ids, artifact=artifact,
                           error_code=output.no_data_code)
+        except InvalidToolCall as exc:
+            return result(ToolStatus.INVALID, error_code=exc.code, error_message=str(exc))
         except PITViolation:
             return result(ToolStatus.FAILED, error_code="PIT_EVIDENCE_BLOCKED",
                           error_message="Tool evidence exceeded the trusted research time.")
@@ -239,7 +251,7 @@ def _financial_tool(name: str, ctx: RunContext, args: ToolArgs) -> ToolOutput:
     return ToolOutput(text, evidence, raw, None if available else "NO_EVIDENCE")
 
 
-def financial_registry() -> ToolRegistry:
+def financial_registry(extra: Iterable[ToolDefinition] = ()) -> ToolRegistry:
     definitions: list[tuple[str, str, type[ToolArgs]]] = [
         ("get_statements", "获取报告期的原始合并财务报表项目，例如营收、归母净利润和经营现金流。", PeriodArgs),
         ("get_ratios", "获取报告期的财务比率与增长指标，例如毛利率、ROE、同比和环比。", PeriodArgs),
@@ -250,4 +262,4 @@ def financial_registry() -> ToolRegistry:
     ]
     retryable = (tools.ToolError, TimeoutError, httpx.TransportError)
     return ToolRegistry([ToolDefinition(name, desc, params, partial(_financial_tool, name), retryable)
-                         for name, desc, params in definitions])
+                         for name, desc, params in definitions] + list(extra))

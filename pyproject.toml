@@ -37,6 +37,7 @@ where = ["packages"]
 
 [tool.setuptools.package-data]
 data_platform = ["config/*.yaml"]
+agent_runtime = ["skills/*/SKILL.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["packages", "."]

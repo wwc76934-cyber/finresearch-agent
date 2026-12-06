@@ -11,7 +11,7 @@ import re
 import time
 from dataclasses import asdict
 from datetime import datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from data_platform.schema import MetricRecord, StatementScope
 from rag_engine.index import get_retriever
@@ -23,6 +23,9 @@ from .context import RunContext, drop_context, fmt
 from .graph import finalize, prepare
 from .llm import LLMResult, call_json, estimate_tokens
 from .state import ArchConfig, ResearchRequest
+
+if TYPE_CHECKING:
+    from .domain_skills import SkillSession
 
 OFF = dict(replanning=False, debate=False, risk_agent=False, tier1_verifier=False, tier2_verifier=False)
 
@@ -184,15 +187,19 @@ def b2_react(ctx: RunContext) -> dict:
     return {}
 
 
-def b2_native(request: ResearchRequest, db_url=None, llm=None, listener=None, persist=True, run_id=None) -> dict:
+def b2_native(request: ResearchRequest, db_url=None, llm=None, listener=None, persist=True, run_id=None, *,
+              skill_session: SkillSession | None = None) -> dict:
     from .native_runtime import run_native
+    from .tool_registry import financial_registry
 
     name = "B2-Native"
     started, t0 = datetime.now(), time.perf_counter()
     ctx = prepare(request, ArchConfig(name=name, **OFF), db_url, llm, listener, run_id)
     try:
         with ctx.tracer.node("react_native") as span:
-            outcome, results = run_native(ctx)
+            registry = financial_registry([skill_session.tool()]) if skill_session and skill_session.mode == "C" else None
+            render = skill_session.render if skill_session and skill_session.mode != "A" else None
+            outcome, results = run_native(ctx, registry=registry, render_system=render)
             summary = {**asdict(outcome), "has_final_output": outcome.has_final_output}
             span["summary"] = f"{outcome.status}: {outcome.model_rounds} model rounds, {outcome.tool_calls} admitted calls"
             if not outcome.has_final_output:
@@ -203,6 +210,8 @@ def b2_native(request: ResearchRequest, db_url=None, llm=None, listener=None, pe
             rep = report_mod.build_report(ctx, {}, {}, name, summarize=False)
         rep["run_outcome"] = summary
         rep["tool_artifacts"] = {r.tool_call_id: r.artifact for r in results if r.artifact}
+        if skill_session is not None:
+            rep["skill_trace"] = skill_session.summary(ctx.tracer.as_dicts())
         return finalize(ctx, rep, started, (time.perf_counter() - t0) * 1000, persist)
     finally:
         drop_context(ctx.run_id)
