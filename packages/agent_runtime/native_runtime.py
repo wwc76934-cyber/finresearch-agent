@@ -11,13 +11,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from data_platform.catalog import cn_name
+from data_platform.schema import MetricRecord
 from data_platform.serving import period_label
 
 from .agents import planner
 from .context import RunContext, fmt
 from .llm import NativeLLMResult, NativeToolCall, parse_json
 from .react_agent import MAX_STEPS
-from .state import Ask
+from .state import Ask, EvidenceCard
 from .tool_registry import ToolRegistry, ToolResult, ToolStatus, financial_registry
 
 
@@ -26,6 +27,7 @@ SYSTEM = """你是投研分析师。使用提供的函数获取数据，按可�
 只在给出最终答复时输出 JSON：
 {"final":{"can_answer":true,"values":{"<ask_id>":数值},"claims":[{"text":"一条论断","sources":["E001"],
 "type":"fact|metric|inference","section":"answer|financials|valuation|events|bear|bull"}]}}
+核实工具报告的异常时，在论断中另填 anomaly_code，并引对应指标证据。数值是来源匹配线索，最终以算子记录为准。
 金额统一用元，百分比转成小数，倍数保持原值。若无法回答，输出
 {"final":{"can_answer":false,"reason":"缺少的披露或证据"}}。"""
 
@@ -71,6 +73,7 @@ class FinalClaim(BaseModel):
     sources: list[str] = Field(default_factory=list)
     type: Literal["fact", "metric", "inference"] = "fact"
     section: Literal["answer", "financials", "valuation", "events", "bear", "bull"] = "financials"
+    anomaly_code: str | None = None
 
 
 class FinalOutput(BaseModel):
@@ -96,30 +99,60 @@ def _final_output(text: str | None) -> FinalOutput | None:
     return final
 
 
-def _apply_final(ctx: RunContext, final: FinalOutput, asks: list[Ask], results: list[ToolResult]) -> None:
+def _apply_final(ctx: RunContext, final: FinalOutput, asks: list[Ask],
+                 results: list[ToolResult]) -> FinalOutput | None:
+    """Validate all proposed output before committing any claims or answers."""
     if not final.can_answer:
         ctx.open_questions.append({"topic": ctx.request.question[:60], "reason": final.reason[:120]})
-        return
-    evidence = {eid: ctx.evidence[eid] for r in results for eid in r.evidence_ids if eid in ctx.evidence}
+        return final
+    evidence = {eid: ctx.evidence[eid] for r in results for eid in r.evidence_ids
+                if eid in ctx.evidence and ctx.evidence[eid].available_at <= ctx.as_of}
+    flags = [flag for r in results if r.tool_name == "detect_anomalies" and r.status == ToolStatus.SUCCESS
+             for flag in r.artifact.get("raw", {}).get("flags", [])]
     claim_types = {"fact": "disclosed_fact", "metric": "derived_metric", "inference": "model_inference"}
+    grounded_claims: list[tuple[FinalClaim, list[EvidenceCard], dict | None]] = []
     for claim in final.claims:
-        sources = [evidence[eid] for eid in dict.fromkeys(claim.sources) if eid in evidence]
-        ctx.add_claim(claim.section, claim_types[claim.type], claim.text[:300], sources, "react_native")
+        if not claim.sources or any(eid not in evidence for eid in claim.sources):
+            return None
+        sources = [evidence[eid] for eid in dict.fromkeys(claim.sources)]
+        flag = None
+        if claim.anomaly_code:
+            metric_ids = {mid for source in sources for mid in source.metric_ids}
+            flag = next((candidate for candidate in flags if candidate["code"] == claim.anomaly_code
+                         and metric_ids.intersection(candidate["metric_ids"])), None)
+            if flag is None:
+                return None
+        grounded_claims.append((claim, sources, flag))
+
+    metric_asks = {a.ask_id: a for a in asks if a.kind == "metric"}
     metric_sources = [(ctx.metric(mid), e) for e in evidence.values() for mid in e.metric_ids]
-    for ask in asks:
-        value = final.values.get(ask.ask_id)
-        if ask.kind != "metric" or value is None:
-            continue
+    grounded_answers: list[tuple[Ask, MetricRecord, EvidenceCard]] = []
+    for ask_id, value in final.values.items():
+        ask = metric_asks.get(ask_id)
+        if ask is None:
+            return None
         # Tie answers to the actual metric, period and source rather than an unrelated first observation.
         for rec, source in metric_sources:
-            if (rec is not None and rec.value is not None and
+            if (rec is not None and rec.value is not None and rec.status == "OK" and
                     (rec.metric == ask.metric or f"{rec.metric}:{rec.extra.get('base_metric')}" == ask.metric) and
                     (not ask.period or rec.period == ask.period) and rec.statement_scope.value == ask.scope and
                     math.isclose(rec.value, value, rel_tol=0.005, abs_tol=1e-9)):
-                ctx.answers[ask.ask_id] = {"ask": ask.model_dump(), "metric_id": rec.metric_id, "value": value,
-                                           "status": "OK", "unit": rec.unit, "display": fmt(rec)}
-                ctx.add_claim("answer", "derived_metric", f"{cn_name(rec.metric)}为{fmt(rec)}", [source], "react_native")
+                grounded_answers.append((ask, rec, source))
                 break
+        else:
+            return None
+
+    for claim, sources, flag in grounded_claims:
+        text = f"[{flag['code']}] {claim.text}" if flag and flag["code"] not in claim.text else claim.text
+        retained = ctx.add_claim(claim.section, claim_types[claim.type], text[:300], sources, "react_native")
+        if flag:
+            ctx.anomalies.setdefault(flag["code"], {**flag, "claim_id": retained.claim_id,
+                                                     "evidence_ids": retained.evidence_ids})
+    for ask, rec, source in grounded_answers:
+        ctx.answers[ask.ask_id] = {"ask": ask.model_dump(), "metric_id": rec.metric_id, "value": rec.value,
+                                   "status": rec.status, "unit": rec.unit, "display": fmt(rec)}
+        ctx.add_claim("answer", "derived_metric", f"{cn_name(rec.metric)}为{fmt(rec)}", [source], "react_native")
+    return final.model_copy(update={"values": {ask.ask_id: rec.value for ask, rec, _ in grounded_answers}})
 
 
 def _record_result(ctx: RunContext, call: NativeToolCall, result: ToolResult, round_no: int,
@@ -200,8 +233,11 @@ def run_native(ctx: RunContext, registry: ToolRegistry | None = None,
             if final is None:
                 return outcome(RunStatus.NO_FINAL_OUTPUT, "FINAL_MISSING_OR_INVALID",
                                "The model did not deliver a complete final answer.")
-            _apply_final(ctx, final, asks, results)
-            return outcome(RunStatus.COMPLETED if final.can_answer else RunStatus.UNANSWERABLE, final=final)
+            grounded = _apply_final(ctx, final, asks, results)
+            if grounded is None:
+                return outcome(RunStatus.NO_FINAL_OUTPUT, "FINAL_NOT_GROUNDED",
+                               "The final answer refers to unsupported evidence, values or anomaly signals.")
+            return outcome(RunStatus.COMPLETED if grounded.can_answer else RunStatus.UNANSWERABLE, final=grounded)
 
         call_ids.update(ids)
         messages.append(response.assistant_message())

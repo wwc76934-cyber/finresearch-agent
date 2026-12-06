@@ -325,3 +325,99 @@ def test_evaluator_cannot_pass_a_failed_native_outcome(monkeypatch):
     task = {"task_id": "test", "ticker": "300750.SZ", "as_of": "2025-12-01", "question": "test",
             "dataset": "golden", "category": "refusal"}
     assert runner.run_task(task, "B2-Native", persist=False)["passed"] is False
+
+
+@pytest.mark.parametrize("final", [
+    {"can_answer": True, "values": {"unknown": 1}},
+    {"can_answer": True, "claims": [{"text": "unsupported", "sources": ["E999"]}]},
+    {"can_answer": True, "claims": [{"text": "no sources"}]},
+])
+def test_ungrounded_final_does_not_write_report_content(context, final):
+    ctx = context(MockLLM(reply(final=final)))
+    outcome, _ = run(ctx)
+    assert outcome.status == RunStatus.NO_FINAL_OUTPUT
+    assert outcome.error_code == "FINAL_NOT_GROUNDED"
+    assert not ctx.claims and not ctx.answers
+
+
+def test_final_value_uses_metric_record_after_matching_model_amount(context):
+    def final(messages):
+        text = json.loads(messages[-1]["content"])["content"]
+        assert "(operating_revenue:" in text
+        rec = next(r for r in ctx.calc.store.values() if r.metric == "operating_revenue")
+        return reply(final={"can_answer": True, "values": {"A1": rec.value * 1.004}})
+
+    ctx = context(MockLLM(reply(call("statement")), final))
+    outcome, _ = run(ctx)
+    answer = ctx.answers["A1"]
+    assert outcome.status == RunStatus.COMPLETED
+    assert outcome.final["values"]["A1"] == answer["value"] == ctx.metric(answer["metric_id"]).value
+
+
+@pytest.mark.parametrize("code", ["GROSS_MARGIN_SHIFT", "INVENTED"])
+def test_final_anomaly_links_verified_tool_flag_to_retained_claim(context, code):
+    from agent_runtime import tools
+    from data_platform.calculators import AnomalyFlag
+
+    def detect(ctx, args):
+        records = tools.get_financial_statements(ctx, datetime(2025, 9, 30).date())
+        record = records["operating_revenue"]
+        evidence = ctx.evidence_from_metric(record, "react")
+        flag = AnomalyFlag(code="GROSS_MARGIN_SHIFT", severity="HIGH", metric_ids=[record.metric_id],
+                           message="Anomaly", suggested_query="Margin")
+        return ToolOutput("Anomaly", [evidence], raw={"flags": [flag.model_dump(mode="json")]})
+
+    def final(messages):
+        ids = json.loads(messages[-1]["content"])["evidence_ids"]
+        return reply(final={"can_answer": True, "claims": [
+            {"text": "信号已核查。", "sources": ids, "anomaly_code": code},
+        ]})
+
+    registry = ToolRegistry([ToolDefinition("detect_anomalies", "Detect.", ToolArgs, detect)])
+    ctx = context(MockLLM(reply(call("flag", "detect_anomalies")), final))
+    outcome, _ = run(ctx, registry=registry)
+    if code == "INVENTED":
+        assert outcome.error_code == "FINAL_NOT_GROUNDED"
+        assert not ctx.anomalies and not ctx.claims
+    else:
+        assert outcome.status == RunStatus.COMPLETED
+        anomaly = ctx.anomalies[code]
+        retained = ctx.claims[anomaly["claim_id"]]
+        assert anomaly["evidence_ids"] == retained.evidence_ids
+        assert f"[{code}]" in retained.text
+
+
+def test_g020_native_anomalies_are_visible_to_unmodified_evaluator(monkeypatch):
+    from agent_runtime import native_runtime
+    from evaluation_platform.datasets import load_tasks
+    from evaluation_platform.evaluators import anomaly_recall
+
+    registry = financial_registry()
+    original_execute = registry.execute
+    observed = []
+
+    def remember(ctx, request):
+        result = original_execute(ctx, request)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(registry, "execute", remember)
+    monkeypatch.setattr(native_runtime, "financial_registry", lambda: registry)
+
+    def final(messages):
+        artifact = observed[0].artifact
+        claims = []
+        for flag in artifact["raw"]["flags"]:
+            sources = [eid for eid, e in artifact["evidence"].items()
+                       if set(e["metric_ids"]) & set(flag["metric_ids"])]
+            if sources:
+                claims.append({"text": flag["message"], "sources": sources, "anomaly_code": flag["code"]})
+        return reply(final={"can_answer": True, "claims": claims})
+
+    task = next(task for task in load_tasks(("golden",)) if task["task_id"] == "G020")
+    request = ResearchRequest(ticker=task["ticker"], question=task["question"],
+                              as_of=datetime.fromisoformat(task["as_of"]), data_mode="offline_golden")
+    report = run_research(request, "B2-Native", llm=MockLLM(reply(call("flags", "detect_anomalies")), final),
+                          persist=False)
+    assert anomaly_recall(task, report)["score"] == 1.0
+    assert all(a["claim_id"] in report["claims"] for a in report["anomalies"])
