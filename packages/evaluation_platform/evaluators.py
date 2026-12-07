@@ -476,7 +476,11 @@ def evaluate(task: dict, rep: dict) -> dict:
             out[name] = r
     out["cost"] = {"latency_ms": rep["totals"]["latency_ms"],
                    "tokens": rep["totals"]["input_tokens"] + rep["totals"]["output_tokens"],
-                   "cost_cny": rep["totals"]["cost_cny"]}
+                   "cost_cny": rep["totals"]["cost_cny"],
+                   **{key: rep["totals"].get(key) for key in (
+                       "simulated_context_tokens", "estimated_input_tokens", "actual_input_tokens",
+                       "actual_output_tokens", "actual_total_tokens", "cached_input_tokens",
+                       "api_attempts_without_full_usage")}}
     return out
 
 

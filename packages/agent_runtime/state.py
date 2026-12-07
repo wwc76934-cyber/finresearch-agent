@@ -69,6 +69,10 @@ class ResearchRequest(BaseModel):
     mode: Literal["fast", "deep"] = "deep"
     focus: list[str] = Field(default_factory=list)
     token_budget: int = 200_000
+    debate_context_policy: Literal["A", "B", "C"] = "A"
+    debate_context_capacity: int = Field(default=8192, gt=0)
+    debate_output_reserve: int = Field(default=768, gt=0)
+    debate_safety_margin: int = Field(default=256, ge=0)
     hitl: bool = False          # pause for human approval instead of silently skipping over-budget re-planning
     hitl_always: bool = False   # with hitl: ask before every re-planning step, even within budget
     fault_injection: dict[str, Any] = Field(default_factory=dict)

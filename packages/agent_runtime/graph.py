@@ -118,7 +118,14 @@ def route_after_collection(state: GraphState) -> str:
 
 
 def _used_tokens(ctx: RunContext) -> int:
-    return sum(s["input_tokens"] + s["output_tokens"] for s in ctx.tracer.spans)
+    # A preserves historical replan decisions. B/C use observed API counts plus input estimates
+    # for unreported attempts; offline estimates are not consumed API budget.
+    if ctx.request.debate_context_policy == "A":
+        return sum(s["input_tokens"] + s["output_tokens"] for s in ctx.tracer.spans)
+    return sum((c.get("actual_input_tokens") or 0) + (c.get("actual_output_tokens") or 0) +
+               (c.get("estimated_input_tokens") or 0) * max(
+                   0, c.get("api_attempts", 0) - int(c.get("actual_input_tokens") is not None))
+               for s in ctx.tracer.spans for c in s["llm_calls"])
 
 
 def node_approval(state: GraphState) -> dict:
@@ -376,13 +383,18 @@ def finalize(ctx: RunContext, rep: dict, started: datetime, latency_ms: float, p
     llm_calls = [c for s in rep["trace"] for c in s.get("llm_calls", []) if c.get("model") != "context"]
     totals["llm_calls"] = len(llm_calls)
     totals["llm_calls_failed"] = sum(1 for c in llm_calls if not c.get("online"))
-    totals["llm_tokens"] = sum(c["in"] + c["out"] for c in llm_calls if c.get("online"))
+    totals["llm_tokens"] = sum(c["in"] + c["out"] for c in llm_calls if c.get("online"))  # legacy
+    totals["actual_total_tokens"] = (totals["actual_input_tokens"] + totals["actual_output_tokens"]
+                                     if totals["actual_input_tokens"] is not None
+                                     and totals["actual_output_tokens"] is not None
+                                     and not totals["api_attempts_without_full_usage"] else None)
     rep["totals"] = {**totals, "latency_ms": latency_ms, "cost_cny": cost, "llm_online": ctx.llm.online}
     kept = {c for sec in rep["sections"] for c in sec["claim_ids"]}
     ctx.tracer.close(ticker=ctx.ticker, as_of_date=ctx.as_of.isoformat(), snapshot_id=ctx.snapshot_id,
                      architecture_tier=ctx.config.name, latency_ms=round(latency_ms, 2), cost_cny=cost,
-                     **{"gen_ai.usage.prompt_tokens": totals["input_tokens"],
-                        "gen_ai.usage.completion_tokens": totals["output_tokens"]},
+                     **{f"gen_ai.usage.{name}_tokens": totals[key] for name, key in
+                        (("prompt", "actual_input_tokens"), ("completion", "actual_output_tokens"))
+                        if totals[key] is not None},
                      pit_compliant=all(ctx.evidence[e].available_at <= ctx.as_of for cid in kept if cid in ctx.claims
                                        for e in ctx.claims[cid].evidence_ids if e in ctx.evidence),
                      anomaly_flags=sorted(ctx.anomalies))

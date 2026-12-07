@@ -150,8 +150,10 @@ class Tracer:
         from opentelemetry.trace import Status, StatusCode
 
         osp.set_attribute("latency_ms", round(span["latency_ms"], 2))
-        osp.set_attribute("gen_ai.usage.prompt_tokens", int(span["input_tokens"]))
-        osp.set_attribute("gen_ai.usage.completion_tokens", int(span["output_tokens"]))
+        observed = self.token_totals(span["llm_calls"])
+        for field, label in (("actual_input_tokens", "prompt"), ("actual_output_tokens", "completion")):
+            if observed[field] is not None:
+                osp.set_attribute(f"gen_ai.usage.{label}_tokens", observed[field])
         osp.set_attribute("tool_calls", len(span["tool_calls"]))
         osp.set_attribute("anomaly_flags", _attr(span["anomaly_flags"]))
         if span.get("summary"):
@@ -207,22 +209,52 @@ class Tracer:
     def llm(self, node: str, res, tier: str, *, success: Optional[bool] = None,
             details: Optional[dict] = None) -> None:
         success = res.text is not None if success is None else success
+        provider = getattr(res, "provider_usage", {})
+        detail = provider.get("prompt_tokens_details")
+        cached = detail.get("cached_tokens") if isinstance(detail, dict) else None
+        if cached is None:
+            cached = provider.get("prompt_cache_hit_tokens")
+        counters = {"node": node, "simulated_context_tokens": res.input_tokens if res.model == "context" else 0,
+                    "estimated_input_tokens": getattr(res, "estimated_input_tokens", None),
+                    "actual_input_tokens": provider.get("prompt_tokens"),
+                    "actual_output_tokens": provider.get("completion_tokens"), "cached_input_tokens": cached,
+                    "provider_usage": provider, "api_attempts": getattr(res, "api_attempts", 0),
+                    "budget_blocked": getattr(res, "budget_blocked", False)}
         span = self._cur()
         if span is not None:
             with self._lock:  # LLM calls may run in parallel threads
                 span["input_tokens"] += res.input_tokens
                 span["output_tokens"] += res.output_tokens
                 call = {"model": res.model, "tier": tier, "in": res.input_tokens,
-                        "out": res.output_tokens, "latency_ms": res.latency_ms, "online": success}
+                        "out": res.output_tokens, "latency_ms": res.latency_ms, "online": success, **counters}
                 if details is not None:
                     call["details"] = details
                 span["llm_calls"].append(call)
         if res.model != "context":
             self._instant_span(f"llm.completion.{res.model}",
                                {"gen_ai.request.model": res.model, "tier": tier, "node": node,
-                                "gen_ai.usage.prompt_tokens": res.input_tokens,
-                                "gen_ai.usage.completion_tokens": res.output_tokens, "online": success},
+                                **{f"gen_ai.usage.{name}_tokens": provider[key] for name, key in
+                                   (("prompt", "prompt_tokens"), ("completion", "completion_tokens"))
+                                   if key in provider}, "online": success},
                                res.latency_ms, None if success else "llm call failed or offline")
+
+    def current_llm_calls(self) -> list[dict]:
+        span = self._cur()
+        return list(span["llm_calls"]) if span else []
+
+    @staticmethod
+    def token_totals(calls) -> dict:
+        fields = ("simulated_context_tokens", "estimated_input_tokens", "actual_input_tokens",
+                  "actual_output_tokens", "cached_input_tokens")
+        out: dict = {}
+        for key in fields:
+            values = [c[key] for c in calls if c.get(key) is not None]
+            out[key] = sum(values) if values else (0 if key.startswith("simulated") else None)
+        out["api_attempts"] = sum(c.get("api_attempts", 0) for c in calls)
+        out["api_attempts_without_full_usage"] = sum(
+            max(0, c.get("api_attempts", 0) - int(c.get("actual_input_tokens") is not None and
+                                                c.get("actual_output_tokens") is not None)) for c in calls)
+        return out
 
     def totals(self) -> dict:
         tin = sum(s["input_tokens"] for s in self.spans)
@@ -230,7 +262,8 @@ class Tracer:
         tools = [t for s in self.spans for t in s["tool_calls"]]
         sigs = [json.dumps([t["tool"], t["args"]], sort_keys=True, default=str) for t in tools]
         return {"input_tokens": tin, "output_tokens": tout, "tool_calls": len(tools),
-                "redundant_tool_calls": len(sigs) - len(set(sigs)), "nodes": len(self.spans)}
+                "redundant_tool_calls": len(sigs) - len(set(sigs)), "nodes": len(self.spans),
+                **self.token_totals([c for s in self.spans for c in s["llm_calls"]])}
 
     def persist(self, db_url: Optional[str] = None) -> None:
         with get_session_factory(db_url)() as s:

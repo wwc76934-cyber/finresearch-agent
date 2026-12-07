@@ -62,6 +62,9 @@ class RunContext:
         self.tracer = Tracer(run_id, listener)
         self.llm = llm or get_llm()
         self.evidence: dict[str, EvidenceCard] = {}
+        # Run-scoped provenance; do not mutate or persist additional fields on EvidenceCard.
+        self.evidence_scope: dict[str, dict] = {}
+        self._debate_documents: dict[str, dict] = {}
         self.claims: dict[str, Claim] = {}
         self.uncertainties: list[UncertaintyStatement] = []
         self.open_questions: list[dict] = []
@@ -109,6 +112,10 @@ class RunContext:
                           excerpt=f"formula: {rec.formula}; inputs: {', '.join(rec.input_ids[:4])}",
                           available_at=rec.available_at, metric_ids=[rec.metric_id], produced_by=produced_by)
         self.evidence[ev.evidence_id] = ev
+        self.evidence_scope[ev.evidence_id] = dict(snapshot_id=self.svc.snapshot_id, ticker=rec.ticker,
+                                                   period=rec.period, unit=rec.unit, metric=rec.metric,
+                                                   value=rec.value, statement_scope=rec.statement_scope.value,
+                                                   computation_as_of=rec.as_of)
         self.lineage.add(rec.metric_id, ev.evidence_id, "metric", "evidence", f"agent.{produced_by}")
         return ev
 
@@ -130,6 +137,17 @@ class RunContext:
                           summary=c.section_path.split(" > ")[-1], excerpt=excerpt, available_at=c.available_at,
                           document_id=c.document_id, page=f"p{c.page_start}-{c.page_end}", produced_by=produced_by)
         self.evidence[ev.evidence_id] = ev
+        document = None
+        if self.request.debate_context_policy == "C":
+            if c.ticker not in self._debate_documents:
+                self._debate_documents[c.ticker] = {d.document_id: d for d in self.svc.documents(c.ticker)}
+            document = self._debate_documents[c.ticker].get(c.document_id)
+        from data_platform.serving import period_label
+
+        self.evidence_scope[ev.evidence_id] = dict(
+            snapshot_id=self.svc.snapshot_id, ticker=c.ticker,
+            period=period_label(document.period_end) if document and document.period_end else None,
+            document_visible=bool(document), unit=c.unit, section_type=c.section_type)
         self.lineage.add(c.document_id, c.chunk_id, "document", "chunk", "rag.chunking")
         self.lineage.add(c.chunk_id, ev.evidence_id, "chunk", "evidence", f"agent.{produced_by}")
         return ev

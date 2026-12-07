@@ -11,14 +11,14 @@ Offline: deterministic templates over the same evidence.
 """
 from __future__ import annotations
 
-import json
 import re
 
 from .. import tools
 from data_platform.catalog import cn_name
 
 from ..context import RunContext, fmt
-from ..llm import call_json, run_parallel
+from ..llm import run_parallel
+from ..debate_context import debate_json
 
 DETAIL = re.compile(r"[^。\n|]*(合计|风险|集中|主要系|所致)[^。\n|]*。")
 DIGIT = re.compile(r"[0-9０-９]|百分之")
@@ -112,7 +112,7 @@ def _claims_view(ctx: RunContext, ids: list[str]) -> list[dict]:
     return [{"claim_id": c, "text": ctx.claims[c].text, "evidence_ids": ctx.claims[c].evidence_ids} for c in ids]
 
 
-def _accept_args(ctx: RunContext, items, side: str, prefix: str, log: dict) -> list[str]:
+def _accept_args(ctx: RunContext, items, side: str, prefix: str, log: dict, loaded=None) -> list[str]:
     """Validate LLM arguments: >=1 existing PIT-safe evidence id, no digits. Rejected ones are logged."""
     ids = []
     for a in (items or [])[:MAX_ARGS]:
@@ -120,7 +120,7 @@ def _accept_args(ctx: RunContext, items, side: str, prefix: str, log: dict) -> l
             continue
         text = str(a.get("thesis") or a.get("text") or "").strip()
         evs = [e for e in a.get("evidence_ids", []) if isinstance(e, str) and e in ctx.evidence
-               and ctx.evidence[e].available_at <= ctx.as_of]
+               and ctx.evidence[e].available_at <= ctx.as_of and (loaded is None or e in loaded)]
         if not text or not evs:
             log["filtered"].append({"side": side, "text": text[:80], "reason": "no valid evidence id"})
             continue
@@ -155,19 +155,21 @@ def _llm_rounds(ctx: RunContext, log: dict, bull_ids: list, bear_ids: list) -> t
     if ctx.thesis_review and ctx.thesis_review.get("items"):   # earlier falsification conditions and how they stand now
         head["earlier_theses"] = review_summary(ctx.thesis_review)
     # ---- round 1: Bull builds the strongest long case
-    _bull_call = lambda: call_json(ctx.llm, ctx.tracer, "bull", "你是看多研究员，基于证据构建最强的看多逻辑，并写出每条逻辑依赖的隐含假设。" + RULES +
+    _bull_call = lambda: debate_json(ctx, "bull", "bull_open", "你是看多研究员，基于证据构建最强的看多逻辑，并写出每条逻辑依赖的隐含假设。" + RULES +
                   '输出JSON {"arguments":[{"thesis":"...","assumption":"...","evidence_ids":["E001"]}]}',
-                  json.dumps({**head, "evidence": _catalog(ctx), "existing_bull_points": _claims_view(ctx, bull_ids)},
-                             ensure_ascii=False), "strong", validate=lambda x: isinstance(x.get("arguments"), list))
+                  {**head, "evidence": _catalog(ctx), "existing_bull_points": _claims_view(ctx, bull_ids)}, catalog=True, validate=lambda x: isinstance(x.get("arguments"), list))
     # ---- round 1: Bear attacks the bull case and asks for targeted counter-evidence (<= 2 queries)
-    _bear_q_call = lambda: call_json(ctx.llm, ctx.tracer, "bear", "你是看空研究员。逐条审阅看多论点，找出其隐含假设的漏洞，并提出最多2个定向检索请求以寻找反例"
+    _bear_q_call = lambda: debate_json(ctx, "bear", "bear_queries", "你是看空研究员。逐条审阅看多论点，找出其隐含假设的漏洞，并提出最多2个定向检索请求以寻找反例"
                   "（例如客户集中度、应收账款账龄、减值计提、关联交易、债务融资）。只输出检索请求，不写论点。"
                   '输出JSON {"queries":[{"query":"中文关键词","section":"NOTES|MDA|RISK_FACTORS|ANNOUNCEMENT","target":"被质疑的看多 claim_id"}]}',
-                  json.dumps({**head, "bull_points": _claims_view(ctx, bull_ids)}, ensure_ascii=False), "strong",
+                  {**head, "bull_points": _claims_view(ctx, bull_ids)},
                   validate=lambda x: isinstance(x.get("queries"), list))
     # Bull's first round and Bear's search queries only need the points that already exist, so they run together
-    d_bull, d = [x if isinstance(x, dict) else None for x in run_parallel([_bull_call, _bear_q_call])]
-    new_bull = _accept_args(ctx, (d_bull or {}).get("arguments"), "bull", "看多：", log)
+    d_bull, d = [x if isinstance(x, tuple) else ({}, set()) for x in run_parallel([_bull_call, _bear_q_call])]
+    d_bull, bull_loaded = d_bull
+    d, _ = d
+    legacy = ctx.request.debate_context_policy == "A"
+    new_bull = _accept_args(ctx, (d_bull or {}).get("arguments"), "bull", "看多：", log, None if legacy else bull_loaded)
     bull_ids += new_bull
     new_ev = []
     for q in ((d or {}).get("queries") or [])[:2]:
@@ -178,34 +180,36 @@ def _llm_rounds(ctx: RunContext, log: dict, bull_ids: list, bear_ids: list) -> t
             ev = ctx.evidence_from_hit(h, "bear")
             if ev.evidence_id not in new_ev:
                 new_ev.append(ev.evidence_id)
-    d = call_json(ctx.llm, ctx.tracer, "bear", "你是看空研究员。针对看多论点给出反驳与看空逻辑，优先使用新检索到的反证；"
+    d = debate_json(ctx, "bear", "bear_response", "你是看空研究员。针对看多论点给出反驳与看空逻辑，优先使用新检索到的反证；"
                   "每条论点用 target 指明反驳的看多 claim_id（独立看空逻辑可留空）。" + RULES +
                   '输出JSON {"arguments":[{"thesis":"...","assumption":"...","target":"C0xx","evidence_ids":["E0xx"]}]}',
-                  json.dumps({**head, "bull_points": _claims_view(ctx, bull_ids), "existing_bear_points": _claims_view(ctx, bear_ids),
+                  {**head, "bull_points": _claims_view(ctx, bull_ids), "existing_bear_points": _claims_view(ctx, bear_ids),
                               "new_counter_evidence": [x for x in _catalog(ctx, 80) if x["id"] in new_ev],
-                              "evidence": _catalog(ctx)}, ensure_ascii=False), "strong",
+                              "evidence": _catalog(ctx)}, catalog=True, counter_ids=new_ev,
                   validate=lambda x: isinstance(x.get("arguments"), list))
-    new_bear = _accept_args(ctx, (d or {}).get("arguments"), "bear", "看空：", log)
+    d, bear_loaded = d or ({}, set())
+    new_bear = _accept_args(ctx, (d or {}).get("arguments"), "bear", "看空：", log, None if legacy else bear_loaded)
     bear_ids += new_bear
     log["rounds"].append({"round": 1, "bull": list(bull_ids), "bear": list(bear_ids), "new_claims": new_bull + new_bear,
                           "new_evidence": new_ev})
     # ---- round 2: Bull rebuts, only if Bear brought new evidence (无新证据不辩论)
     if ctx.config.max_debate_rounds >= 2 and new_bear and new_ev:
-        d = call_json(ctx.llm, ctx.tracer, "bull", "你是看多研究员。逐条回应看空论点：能用证据反驳的就反驳（target 填被反驳的看空 claim_id），"
+        d = debate_json(ctx, "bull", "bull_rebuttal", "你是看多研究员。逐条回应看空论点：能用证据反驳的就反驳（target 填被反驳的看空 claim_id），"
                       "无法反驳的请放入 concessions 并说明。" + RULES +
                       '输出JSON {"arguments":[{"thesis":"...","target":"C0xx","evidence_ids":["E0xx"]}],"concessions":["..."]}',
-                      json.dumps({**head, "bear_points": _claims_view(ctx, new_bear), "evidence": _catalog(ctx)}, ensure_ascii=False),
-                      "strong", validate=lambda x: isinstance(x.get("arguments"), list))
-        rebut = _accept_args(ctx, (d or {}).get("arguments"), "bull", "回应：", log)
+                      {**head, "bear_points": _claims_view(ctx, new_bear), "evidence": _catalog(ctx)},
+                      catalog=True, counter_ids=new_ev, validate=lambda x: isinstance(x.get("arguments"), list))
+        d, rebut_loaded = d or ({}, set())
+        rebut = _accept_args(ctx, (d or {}).get("arguments"), "bull", "回应：", log, None if legacy else rebut_loaded)
         bull_ids += rebut
         log["concessions"] = [str(c)[:100] for c in (d or {}).get("concessions", []) if not DIGIT.search(str(c))]
         log["rounds"].append({"round": 2, "bull": list(bull_ids), "bear": list(bear_ids), "new_claims": rebut, "new_evidence": []})
     # ---- Manager: pair the core disagreements (no digits)
-    d = call_json(ctx.llm, ctx.tracer, "manager", "你是 Review Manager。从多空论点中提炼最多3个核心分歧，每个分歧指明一条看多和一条看空 claim_id，"
+    d = debate_json(ctx, "manager", "pair_disagreements", "你是 Review Manager。从多空论点中提炼最多3个核心分歧，每个分歧指明一条看多和一条看空 claim_id，"
                   "并用一句话说明分歧焦点；再用不超过100字概括。全部文字不得出现数字。"
                   '输出JSON {"disagreements":[{"bull":"C0xx","bear":"C0xx","issue":"..."}],"summary":"..."}',
-                  json.dumps({"bull": _claims_view(ctx, bull_ids), "bear": _claims_view(ctx, bear_ids)}, ensure_ascii=False),
-                  "strong", validate=lambda x: isinstance(x.get("disagreements"), list))
+                  {"bull": _claims_view(ctx, bull_ids), "bear": _claims_view(ctx, bear_ids)}, validate=lambda x: isinstance(x.get("disagreements"), list))
+    d, _ = d or ({}, set())
     for x in ((d or {}).get("disagreements") or [])[:3]:
         if isinstance(x, dict) and x.get("bull") in bull_ids and x.get("bear") in bear_ids and not DIGIT.search(str(x.get("issue", ""))):
             log["disagreements"].append({"bull": x["bull"], "bear": x["bear"], "issue": str(x.get("issue", ""))[:120]})
@@ -259,10 +263,22 @@ def run_debate(ctx: RunContext) -> dict:
     _falsification(ctx, log)
     if not log["manager_summary"]:
         sys_p = "你是 Review Manager。用不超过100字概括多空核心分歧，不得出现任何数字。输出JSON {\"summary\":\"...\"}"
-        user = json.dumps({"bull": [ctx.claims[c].text for c in bull_ids], "bear": [ctx.claims[c].text for c in bear_ids]},
-                          ensure_ascii=False)
-        data = call_json(ctx.llm, ctx.tracer, "manager", sys_p, user, "strong",
-                         validate=lambda d: isinstance(d.get("summary"), str) and not DIGIT.search(d["summary"]))
+        user = {"bull": [ctx.claims[c].text for c in bull_ids], "bear": [ctx.claims[c].text for c in bear_ids]}
+        if ctx.request.debate_context_policy == "C":
+            user = {"bull": _claims_view(ctx, bull_ids), "bear": _claims_view(ctx, bear_ids)}
+        result = debate_json(ctx, "manager", "summarize", sys_p, user,
+                            validate=lambda d: isinstance(d.get("summary"), str) and not DIGIT.search(d["summary"]))
+        data = result[0] if result else None
         log["manager_summary"] = data["summary"] if data else (
             f"多方论据{len(bull_ids)}条、空方论据{len(bear_ids)}条；核心分歧在于盈利增长的质量与可持续性。")
+    if ctx.request.debate_context_policy != "A":
+        gaps = []
+        # Calls share the parent Debate span, including parallel Bull/Bear calls.
+        span = ctx.tracer.current_llm_calls()
+        for call in span:
+            m = call.get("details", {}).get("context_manifest")
+            if m and (m["missing_required_evidence_ids"] or m["missing_required_metrics"] or m["budget_triggered"]):
+                gaps.append({k: m[k] for k in ("stage", "missing_required_evidence_ids",
+                                              "missing_required_metrics", "budget_triggered")})
+        log["context_gaps"] = sorted(gaps, key=lambda entry: entry["stage"])
     return log

@@ -15,9 +15,10 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 import httpx
 
@@ -31,12 +32,53 @@ def estimate_tokens(text: str) -> int:
 
 
 @dataclass
+class ContextLimit:
+    capacity: int
+    output_reserve: int
+    safety_margin: int
+
+    @property
+    def input_limit(self) -> int:
+        return self.capacity - self.output_reserve - self.safety_margin
+
+
+REQUEST_LIMIT: ContextVar[ContextLimit | Literal[False] | None] = ContextVar("request_context_limit", default=None)
+
+
+def context_limit(model: str, tier: str) -> ContextLimit | None:
+    raw = json.loads(os.environ.get("LLM_CONTEXT_LIMITS", "{}")).get(model)
+    if raw is None:
+        return None
+    limit = ContextLimit(raw["capacity"], raw["output_reserve"], raw["safety_margin"])
+    if (any(type(x) is not int or x < 0 for x in (limit.capacity, limit.output_reserve, limit.safety_margin))
+            or limit.input_limit <= 0 or limit.output_reserve <= 0):
+        raise ValueError(f"Invalid context limit for {model}/{tier}")
+    return limit
+
+
+def message_estimate(system: str, user: str) -> int:
+    return estimate_tokens(system) + estimate_tokens(user) + 12
+
+
+def reported_usage(usage: Any) -> dict:
+    # Only non-negative integer counters. Never copy prompts or arbitrary provider strings.
+    if not isinstance(usage, dict):
+        return {}
+    return {k: (reported_usage(v) if isinstance(v, dict) else v) for k, v in usage.items()
+            if isinstance(v, dict) or (type(v) is int and v >= 0)}
+
+
+@dataclass
 class LLMResult:
     text: Optional[str]
     input_tokens: int
     output_tokens: int
     latency_ms: float
     model: str
+    estimated_input_tokens: int | None = field(default=None, kw_only=True)
+    provider_usage: dict = field(default_factory=dict, kw_only=True)
+    api_attempts: int = field(default=0, kw_only=True)
+    budget_blocked: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -85,7 +127,8 @@ class OfflineLLM(BaseLLM):
     online = False
 
     def chat(self, system: str, user: str, tier: str = "strong", json_mode: bool = False) -> LLMResult:
-        return LLMResult(None, estimate_tokens(system + user), 0, 0.0, f"offline-{tier}")
+        return LLMResult(None, estimate_tokens(system + user), 0, 0.0, f"offline-{tier}",
+                         estimated_input_tokens=message_estimate(system, user))
 
 
 class OpenAICompatLLM(BaseLLM):
@@ -105,17 +148,29 @@ class OpenAICompatLLM(BaseLLM):
                                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        estimate = message_estimate(system, user)
+        override = REQUEST_LIMIT.get()
+        limit = None if override is False else override or context_limit(self.models[tier], tier)
+        if limit and estimate > limit.input_limit:
+            return LLMResult(None, 0, 0, 0.0, self.models[tier],
+                             estimated_input_tokens=estimate, budget_blocked=True)
+        if limit:
+            body["max_tokens"] = limit.output_reserve
         t0 = time.perf_counter()
+        usage: dict = {}
         for attempt in range(3):
             try:
                 r = self.client.post(f"{self.base_url}/chat/completions", json=body)
                 r.raise_for_status()
                 data = r.json()
-                usage = data.get("usage", {})
+                usage = reported_usage(data.get("usage"))
                 text = data["choices"][0]["message"]["content"]
+                if text is not None and not isinstance(text, str):
+                    raise ValueError("invalid assistant content")
                 return LLMResult(text, usage.get("prompt_tokens", estimate_tokens(system + user)),
-                                 usage.get("completion_tokens", estimate_tokens(text)),
-                                 (time.perf_counter() - t0) * 1000, self.models[tier])
+                                 usage.get("completion_tokens", estimate_tokens(text) if text else 0),
+                                 (time.perf_counter() - t0) * 1000, self.models[tier],
+                                 estimated_input_tokens=estimate, provider_usage=usage, api_attempts=attempt + 1)
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
                 if code in (401, 402, 403):  # bad key / no balance / forbidden: retrying cannot help
@@ -124,11 +179,13 @@ class OpenAICompatLLM(BaseLLM):
                 if attempt == 2:
                     break
                 time.sleep(2 ** attempt)
-            except (httpx.HTTPError, KeyError, ValueError):
+            except (httpx.HTTPError, KeyError, ValueError, IndexError, TypeError, AttributeError):
                 if attempt == 2:
                     break
                 time.sleep(2 ** attempt)
-        return LLMResult(None, estimate_tokens(system + user), 0, (time.perf_counter() - t0) * 1000, self.models[tier])
+        return LLMResult(None, estimate_tokens(system + user), 0, (time.perf_counter() - t0) * 1000,
+                         self.models[tier], estimated_input_tokens=estimate, provider_usage=usage,
+                         api_attempts=attempt + 1)
 
     def chat_with_tools(self, messages: list[dict], tools: list[dict],
                         tool_choice: str | dict = "auto", tier: str = "strong") -> NativeLLMResult:
@@ -138,11 +195,19 @@ class OpenAICompatLLM(BaseLLM):
         started = time.perf_counter()
         estimated_input = estimate_tokens(json.dumps(body, ensure_ascii=False))
         usage: Any = None
+        limit = context_limit(model, tier)
+        if limit and estimated_input > limit.input_limit:
+            return NativeLLMResult(None, 0, 0, 0.0, model, error_code="CONTEXT_BUDGET_EXCEEDED",
+                                   usage_source="unavailable", estimated_input_tokens=estimated_input,
+                                   budget_blocked=True)
+        if limit:
+            body["max_tokens"] = limit.output_reserve
 
         def failure(code: str, message: str) -> NativeLLMResult:
             inp, out, source = _native_usage(usage, estimated_input, 0)
             return NativeLLMResult(None, inp, out, (time.perf_counter() - started) * 1000, model,
-                                   error_code=code, error_message=message, usage_source=source)
+                                   error_code=code, error_message=message, usage_source=source,
+                                   estimated_input_tokens=estimated_input, provider_usage=reported_usage(usage), api_attempts=1)
 
         # One request per native round. Legacy chat retains its own retry and fallback behavior.
         try:
@@ -177,6 +242,7 @@ class OpenAICompatLLM(BaseLLM):
         inp, out, source = _native_usage(usage, estimated_input, estimated_output)
         return NativeLLMResult(content, inp, out, (time.perf_counter() - started) * 1000, model, calls,
                                choice.get("finish_reason"), usage_source=source,
+                               estimated_input_tokens=estimated_input, provider_usage=reported_usage(usage), api_attempts=1,
                                reasoning_content=reasoning if isinstance(reasoning, str) else None)
 
 
@@ -261,9 +327,9 @@ def cost_cny(tier: str, inp: int, out: int) -> float:
 
 
 def run_cost_cny(spans: list[dict]) -> float:
-    """Only real, successful API calls are billed; context-size estimates are not."""
-    return sum(cost_cny(c["tier"], c["in"], c["out"]) for s in spans for c in s.get("llm_calls", [])
-               if c.get("online") and c.get("model") != "context")
+    """Estimate cost from observed provider counters only; absent usage can understate cost."""
+    return sum(cost_cny(c["tier"], c.get("actual_input_tokens") or 0, c.get("actual_output_tokens") or 0)
+               for s in spans for c in s.get("llm_calls", []))
 
 
 def run_parallel(fns: list) -> list:
