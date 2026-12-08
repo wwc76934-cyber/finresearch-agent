@@ -190,18 +190,18 @@ class OpenAICompatLLM(BaseLLM):
     def chat_with_tools(self, messages: list[dict], tools: list[dict],
                         tool_choice: str | dict = "auto", tier: str = "strong") -> NativeLLMResult:
         model = self.models[tier]
-        body = {"model": model, "temperature": 0.1, "messages": messages,
-                "tools": tools, "tool_choice": tool_choice}
+        body = native_request_body(model, messages, tools, tool_choice)
         started = time.perf_counter()
+        override = REQUEST_LIMIT.get()
+        limit = None if override is False else override or context_limit(model, tier)
+        if limit:
+            body["max_tokens"] = limit.output_reserve
         estimated_input = estimate_tokens(json.dumps(body, ensure_ascii=False))
         usage: Any = None
-        limit = context_limit(model, tier)
         if limit and estimated_input > limit.input_limit:
             return NativeLLMResult(None, 0, 0, 0.0, model, error_code="CONTEXT_BUDGET_EXCEEDED",
                                    usage_source="unavailable", estimated_input_tokens=estimated_input,
                                    budget_blocked=True)
-        if limit:
-            body["max_tokens"] = limit.output_reserve
 
         def failure(code: str, message: str) -> NativeLLMResult:
             inp, out, source = _native_usage(usage, estimated_input, 0)
@@ -244,6 +244,11 @@ class OpenAICompatLLM(BaseLLM):
                                choice.get("finish_reason"), usage_source=source,
                                estimated_input_tokens=estimated_input, provider_usage=reported_usage(usage), api_attempts=1,
                                reasoning_content=reasoning if isinstance(reasoning, str) else None)
+
+
+def native_request_body(model: str, messages: list[dict], tools: list[dict], choice: str | dict) -> dict:
+    return {"model": model, "temperature": 0.1, "messages": messages,
+            "tools": tools, "tool_choice": choice}
 
 
 def _native_usage(usage: Any, estimated_input: int, estimated_output: int) -> tuple[int, int, str]:

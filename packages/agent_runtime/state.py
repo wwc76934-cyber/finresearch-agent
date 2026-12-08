@@ -69,6 +69,10 @@ class ResearchRequest(BaseModel):
     mode: Literal["fast", "deep"] = "deep"
     focus: list[str] = Field(default_factory=list)
     token_budget: int = 200_000
+    native_context_policy: Literal["A", "B", "C"] = "A"
+    native_context_capacity: int = Field(default=8192, gt=0)
+    native_output_reserve: int = Field(default=768, gt=0)
+    native_safety_margin: int = Field(default=256, ge=0)
     debate_context_policy: Literal["A", "B", "C"] = "A"
     debate_context_capacity: int = Field(default=8192, gt=0)
     debate_output_reserve: int = Field(default=768, gt=0)

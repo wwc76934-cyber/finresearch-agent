@@ -58,6 +58,7 @@ class ToolOutput:
     evidence: list[EvidenceCard] = field(default_factory=list)
     raw: dict[str, list[dict]] = field(default_factory=dict)
     no_data_code: str | None = None
+    append_evidence_labels: bool = True
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class ToolResult:
     arguments_fingerprint: str = ""
     artifact: dict = field(default_factory=dict, repr=False)
     handler_invoked: bool = False
+    original_content: str | None = field(default=None, repr=False)
 
     def message(self) -> dict:
         payload = {"tool_name": self.tool_name, "status": self.status, "content": self.model_visible_content,
@@ -132,6 +134,9 @@ class ToolRegistry:
         self._definitions = {definition.name: definition for definition in definitions}
         if len(self._definitions) != len(definitions):
             raise ValueError("Tool names must be unique.")
+
+    def extend(self, definition: ToolDefinition) -> ToolRegistry:
+        return ToolRegistry([*self._definitions.values(), definition])
 
     def specifications(self) -> list[dict]:
         return [definition.specification() for definition in self._definitions.values()]
@@ -193,11 +198,11 @@ class ToolRegistry:
                 rec = metrics.get(evidence.source_ref)
                 exact = f" ({rec['metric']}: {rec['value']} {rec['unit']})" if rec and rec["value"] is not None else ""
                 labels.append(f"[{evidence.evidence_id}] {evidence.summary[:140]}{exact}")
-            labels_text = "\n".join(labels)
+            labels_text = "\n".join(labels) if output.append_evidence_labels else ""
             text = "\n".join(part for part in (output.text[:OBS_CHARS], labels_text) if part)
             return result(ToolStatus.NO_DATA if output.no_data_code else ToolStatus.SUCCESS,
                           model_visible_content=text, evidence_ids=ids, artifact=artifact,
-                          error_code=output.no_data_code)
+                          original_content=output.text, error_code=output.no_data_code)
         except InvalidToolCall as exc:
             return result(ToolStatus.INVALID, error_code=exc.code, error_message=str(exc))
         except PITViolation:
